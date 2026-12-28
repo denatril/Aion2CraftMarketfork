@@ -6,7 +6,8 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "test": "node test/cost.test.js",
+    "test": "node --test test/*.test.js",
+    "test:smoke": "node test/run-smoke.js",
     "pack:win": "electron-packager . \"Aion2 Craft Market\" --platform=win32 --arch=x64 --asar --out=dist --overwrite --icon=build/icon.ico --ignore=^/dist --ignore=^/test --ignore=^/tools --ignore=^/installer"
   },
   "author": "Burak",

@@ -33,7 +33,22 @@ app.on('browser-window-created',(_,win)=>{
       assert(cards.some(c=>c.includes('Fine Odyle al, çevir')&&c.includes('karşılaştırma yapılamadı')),'missing price');
       assert.equal(await js("document.querySelectorAll('#tree .morph-hint').length"),0,'no text block under the card');
       // zoom: edge coordinates stay the same at any zoom level, and the level is clamped
-      const edgesAt=async z=>{await js(`setTreeZoom(${z});`);await new Promise(r=>setTimeout(r,120));return js("[...document.querySelectorAll('#edges path:not([fill])')].map(p=>p.getAttribute('d')).join('|')");};
+      // Drain earlier renders before observing the SVG update scheduled by each zoom.
+      await js('new Promise(resolve => requestAnimationFrame(() => resolve(true)))');
+      const edgesAt=z=>js(`new Promise((resolve, reject) => {
+        const svg = document.querySelector('#edges');
+        const timeout = setTimeout(() => {
+          observer.disconnect();
+          reject(Error('Zoom did not schedule an edge redraw'));
+        }, 3000);
+        const observer = new MutationObserver(() => {
+          observer.disconnect();
+          clearTimeout(timeout);
+          resolve([...svg.querySelectorAll('path:not([fill])')].map(p => p.getAttribute('d')).join('|'));
+        });
+        observer.observe(svg, { childList: true });
+        setTreeZoom(${z});
+      })`);
       const e1=await edgesAt(1),e15=await edgesAt(1.5),e05=await edgesAt(0.5);
       const nums=d=>d.match(/-?\d+(\.\d+)?/g).map(Number);
       // text metrics shift a few pixels between zoom levels, so allow a small tolerance

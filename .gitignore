@@ -5,6 +5,11 @@
 !/package.json
 !/package-lock.json
 !/main.js
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/ci.yml
 !/updater.js
 !/market.js
 !/preload.js
