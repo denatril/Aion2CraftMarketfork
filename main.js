@@ -1,21 +1,12 @@
 // Aion2 Craft Market - Electron main process
 const { app, BrowserWindow, ipcMain, dialog, shell, Notification, screen, Tray, Menu, nativeImage } = require('electron');
 const path = require('path');
+const { getJson } = require('./services/http');
+const { createPlayNC } = require('./services/plaync');
+const { createMarketRefresh } = require('./main/market-refresh');
 const fs = require('fs');
 
-const UA = 'Aion2CraftMarket/0.1 (desktop app)';
-const OFFICIAL_SEARCH = 'https://api-goats.plaync.com/aion2/v2.0/dict/search/item';
-const OFFICIAL_SERVERS = 'https://aion2.plaync.com/en-us/api/gameinfo/servers';
-const OFFICIAL_CATEGORIES = ['Usable_001','Misc_001','Equip_Weapon','Equip_Armor','Equip_Accessory','Usable_Skin','Housing'];
 const SETTINGS_VERSION = 5;
-
-// Fallback if the official server list cannot be reached.
-const FALLBACK_SERVERS = [
-  [1101, 'Siel', 1], [1102, 'Nezekan', 1], [1103, 'Vaizel', 1], [1104, 'Kaisinel', 1], [1105, 'Yustiel', 1],
-  [1106, 'Ariel', 1], [1107, 'Fregion', 1], [1108, 'Meslamtaeda', 1], [1109, 'Hithanya', 1],
-  [2101, 'Israphel', 2], [2102, 'Zikel', 2], [2103, 'Triniel', 2], [2104, 'Lumiel', 2], [2105, 'Marchutan', 2],
-  [2106, 'Azphel', 2], [2107, 'Ereshkigal', 2], [2108, 'Beritra', 2], [2109, 'Nemon', 2]
-].map(([serverId, serverName, raceId]) => ({ serverId, serverName, raceId }));
 
 // ---------- local store ----------
 const DEFAULT_STORE = {
@@ -94,105 +85,7 @@ function saveStore() {
   fs.renameSync(tmp, storePath());
 }
 
-// ---------- http ----------
-async function getJson(url, timeoutMs = 15000) {
-  const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const r = await fetch(url, { headers: { Accept: 'application/json', 'User-Agent': UA }, signal: ctrl.signal });
-    if (!r.ok) throw new Error(`HTTP ${r.status} - ${url}`);
-    return await r.json();
-  } finally { clearTimeout(t); }
-}
-
-// ---------- official item dictionary ----------
-async function searchItems({ keyword, page = 1, size = 30 }) {
-  const qs = new URLSearchParams({ searchKeyword: keyword || '', page: String(page), size: String(size), locale: store.settings.locale });
-  const data = await getJson(`${OFFICIAL_SEARCH}?${qs}`);
-  const items = (data.contents || []).map(c => ({
-    id: c.id, name: c.name, image: c.image, grade: c.grade,
-    category: c.categoryName, tradable: !!c.tradable,
-    description: (c.description || '').replace(/<[^>]*>/g, '')
-  }));
-  // keep metadata so the tree works offline
-  for (const it of items) store.items[it.id] = { ...(store.items[it.id] || {}), ...it };
-  saveStore();
-  return { items, pagination: data.pagination || null };
-}
-
-const serverCache = new Map();
-async function getServers(region) {
-  region = String(region || store.settings.region || 'EU').toLowerCase();
-  if (serverCache.has(region)) return serverCache.get(region);
-  try {
-    const d = await getJson(`${OFFICIAL_SERVERS}?region=${encodeURIComponent(region)}&lang=en`);
-    if (Array.isArray(d.serverList) && d.serverList.length) { serverCache.set(region, d.serverList); return d.serverList; }
-  } catch (e) { console.warn('server list:', e.message); }
-  if (region === 'eu') return [{ serverId: 1316, serverName: 'Bakarma', raceId: 1 }];
-  return FALLBACK_SERVERS;
-}
-
-const FALLBACK_CATEGORIES = [
-  { id: 'Equip_Weapon', name: 'Weapons', child: [] }, { id: 'Equip_Armor', name: 'Armor', child: [] },
-  { id: 'Equip_Accessory', name: 'Accessories', child: [] }, { id: 'Usable_001', name: 'Consumables', child: [] },
-  { id: 'Usable_Skin', name: 'Skins', child: [] }, { id: 'Housing', name: 'Estate', child: [] }, { id: 'Misc_001', name: 'Miscellaneous', child: [] }
-];
-let categoryCache = null;
-async function getCategories() {
-  if (categoryCache) return categoryCache;
-  try {
-    const d = await getJson(`https://api-goats.plaync.com/aion2/v2.0/game/item/category?locale=${encodeURIComponent(store.settings.locale)}`);
-    if (Array.isArray(d) && d.length) { categoryCache = d; store.categories = d; saveStore(); return d; }
-  } catch (e) { console.warn('categories:', e.message); }
-  return store.categories || FALLBACK_CATEGORIES;
-}
-
-// Download the whole official item dictionary (names, icons, grades) into the local store.
-let syncRunning = false;
-async function syncAllItems(sender) {
-  if (syncRunning) return { ok: false, error: 'Zaten çalışıyor' };
-  syncRunning = true;
-  let done = 0, total = 0;
-  const send = (extra) => { try { sender.send('items:syncProgress', { done, total, ...extra }); } catch {} };
-  try {
-    const jobs = [];
-    for (const c of OFFICIAL_CATEGORIES) {
-      const qs = new URLSearchParams({ size: '50', page: '1', locale: store.settings.locale, category1: c });
-      const first = await getJson(`${OFFICIAL_SEARCH}?${qs}`);
-      total += first.pagination?.total || 0;
-      ingest(first.contents || [], c); done += (first.contents || []).length; send({});
-      for (let p = 2; p <= (first.pagination?.lastPage || 1); p++) jobs.push([c, p]);
-    }
-    let i = 0;
-    const worker = async () => {
-      while (i < jobs.length) {
-        const [c, p] = jobs[i++];
-        const qs = new URLSearchParams({ size: '50', page: String(p), locale: store.settings.locale, category1: c });
-        for (let a = 0; a < 3; a++) {
-          try { const d = await getJson(`${OFFICIAL_SEARCH}?${qs}`); ingest(d.contents || [], c); done += (d.contents || []).length; break; }
-          catch (e) { if (a === 2) console.warn('sync page failed', c, p, e.message); await new Promise(r => setTimeout(r, 1500)); }
-        }
-        send({});
-      }
-    };
-    await Promise.all([worker(), worker(), worker(), worker()]);
-    store.itemsSyncedAt = new Date().toISOString();
-    saveStore();
-    send({ finished: true });
-    return { ok: true, count: Object.keys(store.items).length };
-  } catch (e) {
-    saveStore();
-    send({ finished: true, error: e.message });
-    return { ok: false, error: e.message };
-  } finally { syncRunning = false; }
-}
-function ingest(contents, cat1) {
-  for (const c of contents) {
-    const cur = store.items[c.id] || {};
-    store.items[c.id] = { ...cur, id: c.id, cat1: cat1 || cur.cat1, name: c.name, image: c.image, grade: c.grade, category: c.categoryName, tradable: !!c.tradable,
-      description: (c.description || '').replace(/<[^>]*>/g, '') || cur.description || '' };
-  }
-}
+let playNC, marketRefresh;
 
 let mainWin = null;
 
@@ -203,7 +96,7 @@ function registerIpc() {
   // Prices saved by an older version may list items that have no name yet: look them up before the first render.
   ipcMain.handle('store:get', async () => {
     const ids = Object.values(store.questPrices || {}).flatMap(p => Object.keys(p?.prices || {}));
-    await Promise.race([fillMissingNames(ids).catch(e => console.warn('item names:', e.message)), new Promise(r => setTimeout(r, 8000))]);
+    await Promise.race([marketRefresh.fillMissingNames(ids).catch(e => console.warn('item names:', e.message)), new Promise(r => setTimeout(r, 8000))]);
     return store;
   });
   ipcMain.handle('store:patch', (_e, patch) => {
@@ -216,14 +109,14 @@ function registerIpc() {
     saveStore();
     return store;
   });
-  ipcMain.handle('items:search', (_e, args) => searchItems(args));
-  ipcMain.handle('servers:list', (_e, region) => getServers(region));
-  ipcMain.handle('items:syncAll', (e) => syncAllItems(e.sender));
-  ipcMain.handle('categories:list', () => getCategories());
+  ipcMain.handle('items:search', (_e, args) => playNC.searchItems(args));
+  ipcMain.handle('servers:list', (_e, region) => playNC.getServers(region));
+  ipcMain.handle('items:syncAll', (e) => playNC.syncAllItems(e.sender));
+  ipcMain.handle('categories:list', () => playNC.getCategories());
 
   ipcMain.handle('price:questMarkets', (_,source) => {
     if (store.settings.priceSource !== 'questlog') throw Error('Otomatik fiyatlar kapalı');
-    return refreshQuestMarkets(source==='exchange'?'exchange':'questlog');
+    return marketRefresh.refreshQuestMarkets(source==='exchange'?'exchange':'questlog');
   });
   ipcMain.handle('price:itemRange', (event, itemId, world) => {
     const {priceSource, region, serverId} = store.settings;
@@ -252,7 +145,7 @@ function registerIpc() {
   });
   ipcMain.handle('price:ranges', () => {
     if (store.settings.priceSource !== 'questlog') throw Error('Otomatik fiyatlar kapalı');
-    return refreshPriceRanges();
+    return marketRefresh.refreshPriceRanges();
   });
 
   ipcMain.handle('data:export', async () => {
@@ -384,6 +277,8 @@ else app.whenReady().then(() => {
   store = loadStore();
   applySeed(store);
   saveStore();
+  playNC = createPlayNC(store, saveStore, getJson);
+  marketRefresh = createMarketRefresh(store, saveStore, getJson);
   registerIpc();
   createWindow();
   createTray();
@@ -399,59 +294,3 @@ ipcMain.handle('quest:bakarma', e=>{
   if(!questPending) questPending=require('./questlog').fetchPage(1).finally(()=>{questPending=null});
   return questPending;
 });
-const pendingMarkets = new Map();
-// Listed items that neither the official dictionary nor the trade catalog knows get their name
-// and icon from Questlog. Each id is tried once a day.
-const nameTried = new Map();
-async function fillMissingNames(ids) {
-  let catalog; try { catalog = new Set(require('./data/trade-catalog.json').filter(i => i.name).map(i => String(i.id))); } catch { catalog = new Set(); }
-  const now = Date.now();
-  const missing = ids.map(String).filter(id => !store.items[id]?.name && !catalog.has(id) && !(nameTried.get(id) > now - 864e5));
-  if (!missing.length) return 0;
-  missing.forEach(id => nameTried.set(id, now));
-  const found = await require('./market').fetchItemNames(missing, store.settings.locale, getJson);
-  // No icon (e.g. "Artwork: Wrathful Draupnir"): borrow the icon of the base item ("Artwork: Draupnir").
-  const byName = new Map(Object.values(store.items).filter(i => i.name && /^https:/.test(i.image || '')).map(i => [i.name, i.image]));
-  for (const it of Object.values(found)) if (!it.image) it.image = byName.get(it.name.replace(/\b(Wrathful|Sealed) /, '')) || '';
-  for (const [id, it] of Object.entries(found)) store.items[id] = { ...(store.items[id] || {}), ...Object.fromEntries(Object.entries(it).filter(([, v]) => v !== undefined && v !== '')) };
-  if (Object.keys(found).length) saveStore();
-  return Object.keys(found).length;
-}
-async function refreshQuestMarkets(source) {
-  const settings = {...store.settings};
-  const key = settings.region + '-' + settings.serverId;
-  if (pendingMarkets.has(key)) {
-    const current = pendingMarkets.get(key);
-    if(current.source===source) return current;
-    throw Error('Fiyatlar zaten güncelleniyor.');
-  }
-  {
-    const task = require('./market').fetchMarkets(settings,getJson,source).then(snapshot => {
-      store.questPrices = {...store.questPrices,[key]:snapshot};
-      saveStore();
-      return fillMissingNames(Object.keys(snapshot.prices)).catch(e => console.warn('item names:', e.message)).then(() => snapshot);
-    }).then(snapshot => {
-      return {ok:true, listed:Object.keys(snapshot.prices).length, at:snapshot.at};
-    }).finally(()=>pendingMarkets.delete(key));
-    task.source=source;
-    pendingMarkets.set(key,task);
-  }
-  return pendingMarkets.get(key);
-}
-
-// 24 hour low/high of the Local price for every item listed in the current snapshot.
-const pendingRanges = new Map();
-function refreshPriceRanges() {
-  const settings = {...store.settings};
-  const key = settings.region + '-' + settings.serverId;
-  if (pendingRanges.has(key)) return pendingRanges.get(key);
-  const prices = store.questPrices?.[key]?.prices || {};
-  const ids = Object.keys(prices).filter(id => prices[id]?.price != null);
-  const task = require('./market').fetchRanges(settings, getJson, ids).then(result => {
-    store.priceRanges = {...store.priceRanges, [key]: result};
-    saveStore();
-    return {ok:true, count:Object.keys(result.ranges).length, at:result.at};
-  }).finally(() => pendingRanges.delete(key));
-  pendingRanges.set(key, task);
-  return task;
-}
