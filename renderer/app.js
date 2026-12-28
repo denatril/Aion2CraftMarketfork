@@ -17,53 +17,10 @@ const state = {
   listLimit: 200
 };
 
-let METHOD_TYPES,SOURCE_TYPES,WHERE_TR,WHERE_LONG,SOURCE_LABELS_TR;
 const MAX_DEPTH=8;
-function refreshLabels(){
-METHOD_TYPES = {
-  craft: 'Craft',
-  convert: uiText("Dönüşüm"),
-  npc: uiText("NPC'den satın al"),
-  other: uiText("Diğer")
-};
-SOURCE_TYPES = {
-  drop: 'Drop', npc: 'NPC', gather: uiText("Toplama"), quest: uiText("Görev"), chest: uiText("Sandık"), craft: 'Craft', other: uiText("Diğer")
-};
-
-// Market taxes are fixed in the game: server market 10%, World Market 20%.
-
-WHERE_TR = { server: 'Server', world: 'World', npc: 'NPC', gather: uiText("Toplama") };
-WHERE_LONG = { server: 'Server market', world: 'World Market', npc: 'NPC', gather: uiText("Topla (bedava)") };
-SOURCE_LABELS_TR = { 'Crafting': 'Craft', 'Gathering': uiText("Toplama"), 'Merchant NPC': uiText("NPC tüccar"), 'Monster Drop': 'Drop', 'Drop': 'Drop', 'Quest': uiText("Görev"), 'Quest Reward': uiText("Görev ödülü"), 'Chest': uiText("Sandık"), 'Reward Chest': uiText("Sandık"), 'Conversion': uiText("Dönüşüm"), 'Looted from monsters': uiText("Canavar drop"), 'Trade Shop': uiText("Takas dükkanı"), 'Substance Morph': uiText("Dönüşüm"), 'Sanctuary': uiText("Sığınak"), 'Expedition': uiText("Sefer"), 'Field event': uiText("Alan etkinliği"), 'Achievements': uiText("Başarım"), 'Hidden Cube': uiText("Gizli küp"), 'Daeva Pass': 'Daeva Pass', 'Growth Support': uiText("Gelişim desteği") };
-}
-refreshLabels();
-const srcLabel = (s) => (s.label && (SOURCE_LABELS_TR[s.label] || s.label)) || SOURCE_TYPES[s.type] || s.type;
 
 // ---------- helpers ----------
-const $ = (s) => document.querySelector(s);
-function h(tag, props = {}, ...children) {
-  const el = document.createElement(tag);
-  for (const [k, v] of Object.entries(props || {})) {
-    if (v == null || v === false) continue;
-    if (k === 'class') el.className = v;
-    else if (k === 'text') el.textContent = v;
-    else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
-    else if (k === 'dataset') Object.assign(el.dataset, v);
-    else el.setAttribute(k, v);
-  }
-  for (const c of children.flat()) {
-    if (c == null || c === false) continue;
-    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
-  }
-  return el;
-}
-const fmt = (n) => (n == null || !isFinite(n)) ? '—' : Math.round(n).toLocaleString(uiText("tr-TR"));
-const errText = (e) => uiError(String((e && e.message) || e).replace(/^Error invoking remote method '[^']+': /, '').replace(/^(TypeError|Error): /, ''));
 const uid = () => Math.random().toString(36).slice(2, 10);
-function toast(msg,warning=false) {
-  const t = $('#toast'); t.textContent = msg; t.classList.toggle('notice',warning); t.classList.add('show');
-  clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('show'), warning?6500:2600);
-}
 function item(id) {
   return state.store.items[String(id)] || { id, name: `#${id}`, image: '', grade: '', category: '' };
 }
@@ -1548,24 +1505,7 @@ async function boot() {
   // an opportunity notification opens its list
   window.api.onNotifyClick?.(action => { closeModal(); ({ MustBuy: openMustBuy, MustCraft: openMustCraft, MustTrade: () => openTrades() })[action]?.(); });
   scheduleAutoRefresh();
-  $('#regionSelect').addEventListener('change', onServerChange);
-  $('#serverSelect').addEventListener('change', onServerChange);
-  $('#searchInput').addEventListener('input', onSearchInput);
-  document.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () => setTab(b.dataset.tab)));
-  $('#fCraft').addEventListener('change', () => { renderCatTree(); refreshList(); });
-  $('#fTrade').addEventListener('change', () => {renderCatTree();refreshList();});
-  $('#settingsBtn').addEventListener('click', openSettings);
-  $('#gatheringBtn').addEventListener('click', openGatheringPanel);
-  $('#profitBtn').addEventListener('click', openProfitPanel);
-  $('#tradeBtn').addEventListener('click', openTrades);
-  $('#mustCraftBtn').addEventListener('click', () => openMustCraft());
-  $('#refreshPricesBtn').addEventListener('click',refreshFrom);
-  $('#exportBtn').addEventListener('click', async () => { const p = await window.api.exportData(); if (p) toast(uiText("Dışa aktarıldı")); });
-  $('#importBtn').addEventListener('click', async () => { const s = await window.api.importData(); if (s) { state.store = s; renderAll(); toast(uiText("İçe aktarıldı")); } });
-  window.addEventListener('resize', () => { sizeCanvasToView(); requestAnimationFrame(drawEdges); });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
-  enablePan();
-  enableZoom();
+  bindAppEvents();
   setTab('cats');
   runItemSync(false);
 }
