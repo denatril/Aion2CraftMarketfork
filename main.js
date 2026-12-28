@@ -1,6 +1,9 @@
 // Aion2 Craft Market - Electron main process
-const { app, BrowserWindow, ipcMain, dialog, shell, Notification, screen, Tray, Menu, nativeImage } = require('electron');
+const electron = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, Notification } = electron;
 const path = require('path');
+const { createLifecycle } = require('./main/lifecycle');
+const { registerMarketIpc, registerDesktopIpc } = require('./main/ipc');
 const fs = require('fs');
 
 const UA = 'Aion2CraftMarket/0.1 (desktop app)';
@@ -194,7 +197,7 @@ function ingest(contents, cat1) {
   }
 }
 
-let mainWin = null;
+const lifecycle = createLifecycle(electron, () => store, saveStore);
 
 // ---------- IPC ----------
 function registerIpc() {
@@ -221,39 +224,7 @@ function registerIpc() {
   ipcMain.handle('items:syncAll', (e) => syncAllItems(e.sender));
   ipcMain.handle('categories:list', () => getCategories());
 
-  ipcMain.handle('price:questMarkets', (_,source) => {
-    if (store.settings.priceSource !== 'questlog') throw Error('Otomatik fiyatlar kapalı');
-    return refreshQuestMarkets(source==='exchange'?'exchange':'questlog');
-  });
-  ipcMain.handle('price:itemRange', (event, itemId, world) => {
-    const {priceSource, region, serverId} = store.settings;
-    if (event.sender !== mainWin.webContents || priceSource !== 'questlog') throw Error('Market unavailable');
-    const marketId = world ? store.questPrices?.[region + '-' + serverId]?.worldId : serverId;
-    return require('./market').fetchItemRange(Number(itemId), Number(marketId), getJson);
-  });
-  ipcMain.handle('price:history', (event, itemId, world, range) => {
-    const {priceSource, region, serverId} = store.settings;
-    if (event.sender !== mainWin.webContents || priceSource !== 'questlog') throw Error('Market unavailable');
-    const marketId = world ? store.questPrices?.[region + '-' + serverId]?.worldId : serverId;
-    if (!marketId) throw Error('World Market unknown');
-    return require('./market').fetchItemHistory(Number(itemId), Number(marketId), String(range), getJson);
-  });
-  // Price alerts: a Windows notification, and the taskbar button flashes while the window is in the background.
-  ipcMain.handle('notify:show', (event, title, body, action) => {
-    if (event.sender !== mainWin.webContents) return false;
-    const text = v => String(v ?? '').slice(0, 300);
-    if (!mainWin.isFocused()) mainWin.flashFrame(true);
-    if (!Notification.isSupported()) return false;
-    const n = new Notification({ title: text(title), body: text(body) });
-    // clicking brings the window back (also from the tray) and opens the list the notification is about
-    n.on('click', () => { showMain(); if (typeof action === 'string' && mainWin && !mainWin.isDestroyed()) mainWin.webContents.send('notify:click', action.slice(0, 40)); });
-    n.show();
-    return true;
-  });
-  ipcMain.handle('price:ranges', () => {
-    if (store.settings.priceSource !== 'questlog') throw Error('Otomatik fiyatlar kapalı');
-    return refreshPriceRanges();
-  });
+  registerMarketIpc(ipcMain, store, lifecycle, getJson, { refreshQuestMarkets, refreshPriceRanges });
 
   ipcMain.handle('data:export', async () => {
     const r = await dialog.showSaveDialog({ defaultPath: 'aion2-tarifler.json', filters: [{ name: 'JSON', extensions: ['json'] }] });
@@ -277,128 +248,21 @@ function registerIpc() {
   });
 }
 
-// ---------- in-game overlay ----------
-// A separate always-on-top window at the bottom right of the screen with the selected items.
-// It is click-through and never takes focus. It does not read from or inject into the game.
-let overlayWin = null, overlayData = null, overlayOn = false;
-const OVERLAY_W = 360, OVERLAY_H = 420, OVERLAY_MARGIN = 16;
-function placeOverlay() {
-  const area = screen.getPrimaryDisplay().workArea;
-  overlayWin.setBounds({ x: area.x + area.width - OVERLAY_W - OVERLAY_MARGIN, y: area.y + area.height - OVERLAY_H - OVERLAY_MARGIN, width: OVERLAY_W, height: OVERLAY_H });
-}
-function ensureOverlay() {
-  if (overlayWin && !overlayWin.isDestroyed()) return overlayWin;
-  overlayWin = new BrowserWindow({
-    width: OVERLAY_W, height: OVERLAY_H, show: false, frame: false, transparent: true, resizable: false, movable: false,
-    focusable: false, skipTaskbar: true, alwaysOnTop: true, hasShadow: false, fullscreenable: false,
-    webPreferences: { preload: path.join(__dirname, 'overlay-preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true }
-  });
-  overlayWin.setAlwaysOnTop(true, 'screen-saver');
-  overlayWin.setIgnoreMouseEvents(true);
-  overlayWin.setVisibleOnAllWorkspaces(true);
-  placeOverlay();
-  overlayWin.loadFile(path.join(__dirname, 'renderer', 'overlay.html'));
-  overlayWin.webContents.on('did-finish-load', () => { if (overlayData) overlayWin.webContents.send('overlay:data', overlayData); });
-  overlayWin.on('closed', () => { overlayWin = null; });
-  return overlayWin;
-}
-// Shown while the app is in the background (for example while playing), hidden while the app has focus.
-function syncOverlay() {
-  const background = mainWin && !mainWin.isDestroyed() && (!mainWin.isFocused() || !mainWin.isVisible() || mainWin.isMinimized());
-  const want = overlayOn && overlayData?.items?.length && background;
-  if (!want) { if (overlayWin && !overlayWin.isDestroyed()) overlayWin.hide(); return; }
-  const win = ensureOverlay();
-  placeOverlay();
-  if (!win.isVisible()) win.showInactive();
-}
-ipcMain.handle('overlay:set', (_e, on, data) => {
-  overlayOn = !!on;
-  if (data) overlayData = data;
-  if (overlayWin && !overlayWin.isDestroyed() && overlayData) overlayWin.webContents.send('overlay:data', overlayData);
-  syncOverlay();
-  return overlayOn;
-});
-
-// ---------- System tray ----------
-// The window's X hides the app to the tray (bottom right); the tray icon reopens it, and its menu quits.
-let tray = null, quitting = false, trayLang = 'tr';
-const TRAY_TEXT = {
-  tr: { open: 'Aç', quit: 'Çıkış', hint: 'Uygulama sağ altta çalışmaya devam ediyor. Açmak için simgeye tıkla, kapatmak için sağ tıklayıp Çıkış de.' },
-  en: { open: 'Open', quit: 'Quit', hint: 'The app keeps running at the bottom right. Click the icon to open it, right-click it and choose Quit to close it.' }
-};
-function showMain() {
-  if (!mainWin || mainWin.isDestroyed()) { createWindow(); return; }
-  if (mainWin.isMinimized()) mainWin.restore();
-  mainWin.show();
-  mainWin.focus();
-}
-function buildTrayMenu() {
-  const t = TRAY_TEXT[trayLang];
-  tray.setContextMenu(Menu.buildFromTemplate([
-    { label: t.open, click: showMain },
-    { type: 'separator' },
-    { label: t.quit, click: () => { quitting = true; app.quit(); } }
-  ]));
-}
-function createTray() {
-  tray = new Tray(nativeImage.createFromPath(path.join(__dirname, 'build', 'icon.ico')));
-  tray.setToolTip('Aion2 Craft Market');
-  tray.on('click', showMain);
-  buildTrayMenu();
-}
-app.on('before-quit', () => { quitting = true; });
-ipcMain.handle('tray:language', (_e, lang) => { trayLang = lang === 'en' ? 'en' : 'tr'; if (tray) buildTrayMenu(); });
-
-function createWindow() {
-  const win = new BrowserWindow({
-    width: 1440, height: 900, minWidth: 1000, minHeight: 600,
-    backgroundColor: '#0f1420',
-    title: 'Aion2 Craft Market',
-    icon: path.join(__dirname, 'build', 'icon.png'),
-    autoHideMenuBar: true,
-    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true }
-  });
-  win.webContents.once('did-finish-load', () => {
-    require('./updater').checkForUpdate(app, win).catch(error => console.warn('Update:', error.message));
-  });
-  win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
-  mainWin = win;
-  win.on('focus', syncOverlay);
-  for (const ev of ['blur', 'minimize', 'restore', 'hide', 'show']) win.on(ev, syncOverlay);
-  win.on('close', event => {
-    if (quitting || !tray) return;
-    event.preventDefault();
-    win.hide();
-    // explain it once, the first time the window goes to the tray
-    if (!store.trayHintShown) {
-      store.trayHintShown = true;
-      saveStore();
-      tray.displayBalloon({ iconType: 'info', title: 'Aion2 Craft Market', content: TRAY_TEXT[trayLang].hint });
-    }
-  });
-  win.on('closed', () => { if (overlayWin && !overlayWin.isDestroyed()) overlayWin.destroy(); });
-}
-
 if (app.isPackaged && !app.requestSingleInstanceLock()) app.quit();
 else app.whenReady().then(() => {
   store = loadStore();
   applySeed(store);
   saveStore();
   registerIpc();
-  createWindow();
-  createTray();
+  lifecycle.createWindow();
+  lifecycle.createTray();
   // starting the app again while it sits in the tray brings the window back
-  app.on('second-instance', showMain);
-  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+  app.on('second-instance', lifecycle.showMain);
+  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) lifecycle.createWindow(); });
 });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
 
-let questPending;
-ipcMain.handle('quest:bakarma', e=>{
-  if(e.sender!==mainWin.webContents) throw Error('Geçersiz pencere');
-  if(!questPending) questPending=require('./questlog').fetchPage(1).finally(()=>{questPending=null});
-  return questPending;
-});
+registerDesktopIpc(ipcMain, lifecycle, Notification);
 const pendingMarkets = new Map();
 // Listed items that neither the official dictionary nor the trade catalog knows get their name
 // and icon from Questlog. Each id is tried once a day.
